@@ -1,0 +1,20 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:8765/hook",
+            "timeout": 3,
+            "headers": {
+              "Authorization": "Bearer ${DEMO_HOOK_TOKEN}"
+            },
+            "allowedEnvVars": ["DEMO_HOOK_TOKEN"]
+          }
+        ]
+      }
+    ]
+  }
+}
+
