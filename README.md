@@ -1,42 +1,42 @@
-# 不要把运行时状态塞进用户消息
+# Stop Stuffing Runtime State into User Messages
 
-## 用 Claude Code `UserPromptSubmit` Hook 构建动态上下文注入层
+## Build a Dynamic Context Injection Layer with Claude Code `UserPromptSubmit` Hook
 
-很多 Claude Code 集成最初都会这样做：
+Many Claude Code integrations start like this:
 
 ```python
 prompt = runtime_context + "\n\n" + user_message
 ```
 
-它能工作，但运行时状态因此伪装成了用户说的话。来源、生命周期和消费规则全部混在一个字符串里；当系统同时存在交互请求、定时任务和后台命令时，问题会更明显。
+It works, but runtime state ends up masquerading as something the user said. Source, lifecycle, and consumption rules all collapse into a single string — and the problem gets worse when the system juggles interactive requests, scheduled tasks, and background commands at the same time.
 
-一个更干净的结构是：
+A cleaner structure:
 
-> 编排层决定本轮应该注入什么，Hook 只负责把它运输到 Claude Code。
+> The orchestration layer decides what qualifies for this turn. The Hook just ships it to Claude Code.
 
-本文给出一个最小实现。它使用 Claude Code 原生 HTTP Hook，不引入数据库、消息队列或额外框架。
+This repository provides a minimal implementation. It uses Claude Code's native HTTP Hook — no database, message queue, or extra framework required.
 
-## 问题不只是 prompt 太长
+## The Problem Goes Beyond Prompt Length
 
-直接拼接动态上下文通常会带来四类问题：
+Concatenating dynamic context directly into user messages typically causes four kinds of trouble:
 
-1. **角色污染**：模型难以稳定区分用户原话和外部系统提供的事实。
-2. **归因混乱**：日志和回放里看起来像是用户亲口提交了这些内容。
-3. **生命周期失控**：一次性规则可能被定时任务提前消费，或者被重复注入。
-4. **维护分散**：每个消息入口各自拼字符串，新增入口时很容易漏掉或重复。
+1. **Role pollution**: The model struggles to reliably distinguish user intent from system-injected facts.
+2. **Attribution confusion**: Logs and replays make it look like the user personally submitted the injected content.
+3. **Lifecycle mismatch**: A one-shot rule may be consumed by a scheduled task too early, or injected repeatedly.
+4. **Maintenance sprawl**: Each message entry point assembles its own string — easy to miss or duplicate when adding new ones.
 
-静态项目规范仍然适合写进 `CLAUDE.md`。这里要解决的是另一类信息：当前分支、CI 结果、部署目标、工单状态，或者只对下一次交互有效的临时规则。
+Static project conventions still belong in `CLAUDE.md`. What we're solving here is a different category: current branch, CI results, deployment targets, ticket state, or temporary rules that should apply to exactly one interaction.
 
-## 最小架构
+## Minimal Architecture
 
 ```text
-用户或调度器
+User or Scheduler
     │
     ▼
 Orchestrator
-  1. 给本轮分类
-  2. 保存本轮动态上下文
-  3. 启动 Claude Code
+  1. Classify the turn
+  2. Store the turn's dynamic context
+  3. Launch Claude Code
     │
     ▼
 Claude Code ── UserPromptSubmit HTTP Hook ──► Context Server
@@ -45,10 +45,10 @@ Claude Code ── UserPromptSubmit HTTP Hook ──► Context Server
     ◄───────────────────────────────────────────┘
     │
     ▼
-模型看到：原始用户消息 + 独立的动态上下文
+Model sees: original user message + separate dynamic context
 ```
 
-Claude Code 的 `UserPromptSubmit` 在用户 prompt 被模型处理前触发。HTTP endpoint 返回：
+Claude Code's `UserPromptSubmit` fires before the user prompt reaches the model. The HTTP endpoint returns:
 
 ```json
 {
@@ -59,93 +59,93 @@ Claude Code 的 `UserPromptSubmit` 在用户 prompt 被模型处理前触发。H
 }
 ```
 
-根据[官方 Hooks reference](https://code.claude.com/docs/en/hooks#userpromptsubmit)，`additionalContext` 会作为 system reminder 加入当前上下文，不会被替换成新的用户消息。不要进一步假设所有模型供应方最终都使用完全相同的底层 API role；公开接口保证的是 Claude Code 的 system-reminder 语义。
+Per the [official Hooks reference](https://code.claude.com/docs/en/hooks#userpromptsubmit), `additionalContext` is added as a system reminder in the current context — it does not replace the user message. Do not further assume that all model providers will use the exact same underlying API role; the public contract guarantees Claude Code's system-reminder semantics.
 
-## 先分类，再组合上下文
+## Classify First, Assemble Context Second
 
-Hook 不应该根据 prompt 内容猜测业务类型。分类应由真正知道调用来源的编排层完成。
+The Hook should not guess business type from prompt content. Classification belongs in the orchestration layer — the part that actually knows where the call came from.
 
-这个示例使用五种轮次：
+This example uses five turn kinds:
 
-| 轮次 | 例子 | 注入内容 |
+| Turn Kind | Example | Injected Content |
 |---|---|---|
-| `interactive` | 用户主动提问 | 运行时状态 + 待消费的一次性规则 |
-| `scheduled` | 定时巡检 | 运行时状态 + 本轮任务事实 |
-| `continuation` | 工作流后续步骤 | 运行时状态 + 本轮任务事实 |
-| `internal` | 内部维护任务 | 不注入 |
-| `command` | 本地控制命令 | 不注入 |
+| `interactive` | User asks a question | Runtime state + pending one-shot rules |
+| `scheduled` | Periodic health check | Runtime state + turn-specific facts |
+| `continuation` | Workflow follow-up step | Runtime state + turn-specific facts |
+| `internal` | Internal maintenance task | Nothing |
+| `command` | Local control command | Nothing |
 
-资格判断集中在一个 context builder 中。消息入口只负责给出 `kind`，不各自拼装文本。
+Eligibility logic lives in a single context builder. Message entry points only supply the `kind` — they never assemble text themselves.
 
-## 一次性上下文不是一个布尔开关
+## One-Shot Context Is Not a Boolean Toggle
 
-“只给下一次真实交互使用”至少包含三个条件：
+"Use this only for the next real interaction" involves at least three conditions:
 
 ```text
 pending
-  ├─ scheduled / continuation / internal → 保留 pending
+  ├─ scheduled / continuation / internal → preserve pending
   └─ interactive
-       ├─ context 构建失败 → 保留 pending
-       └─ context 构建成功 → delivered → 清空
+       ├─ context build fails → preserve pending
+       └─ context build succeeds → delivered → clear
 ```
 
-关键点是：**先成功构建返回内容，再消费状态**。如果在 Hook 请求到达前就清空，一次网络错误就可能永久丢失这条规则。
+The key point: **build the context successfully first, then consume the state**. If you clear the state before the Hook request arrives, a single network error can permanently lose the rule.
 
-示例中的一次性规则是“下一次交互启用严格安全审查”，但同样的机制也适用于临时部署约束、单次用户偏好或上游系统刚生成的分析结果。
+The example's one-shot rule is "enable strict security review for the next interactive turn," but the same mechanism applies to temporary deployment constraints, single-use user preferences, or analysis results just produced by an upstream system.
 
-## 为什么这个示例只保存一个 active turn
+## Why This Example Only Stores One Active Turn
 
-示例里的 orchestrator 串行调用 Claude Code，所以任一时刻只有一个正在提交的 turn。此时保存一个 `active_turn`，并在 Hook 到达时做 prompt 精确匹配，已经足够可靠。
+The example orchestrator calls Claude Code serially, so at most one turn is being submitted at any moment. Storing a single `active_turn` and doing exact prompt matching when the Hook arrives is reliable enough for this case.
 
-如果你的系统允许并发，不要继续共享一个全局槽位。应改为按 session/request correlation 保存多条记录，并为并发、超时和清理建立明确协议。不要在没有并发需求时预先造一套 lease 和队列状态机。
+If your system allows concurrency, do not keep sharing a single global slot. Switch to per-session or per-request correlation, and establish explicit protocols for concurrency, timeouts, and cleanup. Do not pre-build a lease and queue state machine before you actually need concurrency.
 
-## 故障策略：上下文可以缺席，原消息不能丢
+## Failure Strategy: Context May Be Absent, the Original Message Must Not Be Lost
 
-官方 HTTP Hook 的非 2xx、连接失败和超时都是非阻塞错误，Claude Code 会继续处理原 prompt。这个默认行为很适合动态上下文：
+The official HTTP Hook treats non-2xx responses, connection failures, and timeouts as non-blocking errors — Claude Code proceeds with the original prompt. This default behavior is a good fit for dynamic context:
 
-- Hook 服务不可用：原消息继续发送。
-- 没有 active turn：返回 `200 {}`。
-- prompt 与准备中的 turn 不一致：返回 `200 {}`，并保留一次性状态。
-- token 不正确：返回 `401`，Claude Code 非阻塞放行。
+- Hook service unavailable: original message goes through.
+- No active turn: return `200 {}`.
+- Prompt does not match the prepared turn: return `200 {}` and preserve one-shot state.
+- Incorrect token: return `401`; Claude Code proceeds non-blocking.
 
-这是一种 fail-open 选择。它适合“补充上下文”，不适合必须强制执行的安全门禁。安全门禁应使用明确的阻断决策，并单独评估失败策略。
+This is a fail-open choice. It works for supplementary context — not for mandatory security gates. Security gates require explicit blocking decisions and their own failure strategy.
 
-## 安全边界
+## Security Boundaries
 
-最小示例仍然做了这些约束：
+Even as a minimal example, the following constraints are in place:
 
-- HTTP 服务只监听 `127.0.0.1`。
-- token 通过环境变量进入 Authorization header，不写进仓库。
-- `allowedEnvVars` 只开放需要的变量。
-- Hook 输入做类型和大小校验。
-- 不把完整 prompt 写入服务日志。
-- 使用精确 prompt 匹配，避免无关请求拿到正在准备的上下文。
+- The HTTP server listens only on `127.0.0.1`.
+- The token enters the Authorization header via environment variable — never committed to the repository.
+- `allowedEnvVars` exposes only the required variable.
+- Hook input is validated for type and size.
+- Full prompts are not written to server logs.
+- Exact prompt matching prevents unrelated requests from receiving prepared context.
 
-生产实现还应按自己的信任边界处理敏感字段、日志脱敏、并发隔离和密钥轮换。
+Production implementations should additionally handle sensitive fields, log redaction, concurrency isolation, and key rotation according to their own trust boundaries.
 
-## 运行示例
+## Running the Example
 
-要求：Python 3.10+，以及已安装的 Claude Code。Python 示例只使用标准库。
+Requirements: Python 3.10+ and a working Claude Code installation. The Python example uses only the standard library.
 
-### 1. 设置本地 token
+### 1. Set a Local Token
 
-在准备运行服务和 Claude Code 的终端中设置同一个值：
+In the terminal where you will run both the server and Claude Code:
 
 ```bash
 export DEMO_HOOK_TOKEN="replace-with-a-long-random-value"
 ```
 
-仓库中的 [`.claude/settings.json`](.claude/settings.json) 会让 Claude Code 把这个变量插入 HTTP Hook 的 Authorization header。
+The included [`.claude/settings.json`](.claude/settings.json) tells Claude Code to insert this variable into the HTTP Hook's Authorization header.
 
-### 2. 启动 Context Server
+### 2. Start the Context Server
 
 ```bash
 python3 demo/context_hook.py
 ```
 
-### 3. 运行普通交互
+### 3. Run an Interactive Turn
 
-另开一个同样设置了 token 的终端，在仓库根目录运行：
+In another terminal with the same token set, from the repository root:
 
 ```bash
 python3 demo/run_turn.py ask interactive \
@@ -153,16 +153,16 @@ python3 demo/run_turn.py ask interactive \
   --runtime "branch=feature/auth; ci=passing"
 ```
 
-用户 prompt 仍然只有 `Review the authentication changes.`；分支和 CI 状态由 Hook 独立注入。
+The user prompt remains `Review the authentication changes.` — branch and CI status are injected independently by the Hook.
 
-### 4. 安排一条一次性规则
+### 4. Arm a One-Shot Rule
 
 ```bash
 python3 demo/run_turn.py arm-once \
   "For the next interactive turn, review trust boundaries before style issues."
 ```
 
-定时轮次不会消费它：
+A scheduled turn will not consume it:
 
 ```bash
 python3 demo/run_turn.py ask scheduled \
@@ -171,52 +171,52 @@ python3 demo/run_turn.py ask scheduled \
   --turn-context "trigger=hourly"
 ```
 
-下一次 `interactive` 会收到并消费这条规则。
+The next `interactive` turn receives and consumes the rule.
 
-### 5. 运行测试
+### 5. Run Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖：轮次资格、一次性消费、非交互轮次不误消费、prompt 不匹配时不消费，以及 active turn 串行约束。
+Tests cover: turn eligibility, one-shot consumption, non-interactive turns preserving one-shot state, prompt mismatch preserving one-shot state, and the active-turn serialization constraint.
 
-## 生产检查清单
+## Production Checklist
 
-- [ ] 动态信息与静态 `CLAUDE.md` 规则已分开。
-- [ ] 每个调用入口都有明确的 turn kind。
-- [ ] 一次性状态只在成功生成上下文后消费。
-- [ ] Hook 服务故障不会吞掉原始 prompt。
-- [ ] endpoint 只暴露在需要的网络边界内并启用鉴权。
-- [ ] 日志不会记录 prompt、token 或敏感上下文。
-- [ ] 并发模型与 active-turn 存储方式一致。
-- [ ] 验收使用隔离测试会话，不在生产长会话中切模型或反复 resume。
+- [ ] Dynamic information is separated from static `CLAUDE.md` rules.
+- [ ] Every call site has an explicit turn kind.
+- [ ] One-shot state is consumed only after context is successfully built.
+- [ ] Hook service failure does not swallow the original prompt.
+- [ ] The endpoint is exposed only within the required network boundary and authenticated.
+- [ ] Logs do not record prompts, tokens, or sensitive context.
+- [ ] The concurrency model matches the active-turn storage strategy.
+- [ ] Acceptance testing uses isolated test sessions — not production long-running sessions with model switches or repeated resumes.
 
-## 什么时候不需要这套结构
+## When You Don't Need This
 
-- 信息是静态项目规范：写 `CLAUDE.md`。
-- 只在会话启动时读取一次：考虑 `SessionStart` Hook。
-- 没有外部 orchestrator，也不需要区分轮次：一个简单的 command hook 可能就够了。
-- 上下文缺失必须阻止执行：不要照搬本文的 fail-open 策略。
+- The information is a static project convention: put it in `CLAUDE.md`.
+- It only needs to be read once at session start: consider a `SessionStart` Hook.
+- There is no external orchestrator and no need to distinguish turn kinds: a simple command hook may be enough.
+- Missing context must block execution: do not adopt the fail-open strategy described here.
 
-## 结论
+## Conclusion
 
-Hook 的价值不只是“在 prompt 前再塞一段文字”。真正值得维护的是清楚的职责边界：
+The value of a Hook is not just "prepend another block of text to the prompt." What's truly worth maintaining is a clear separation of responsibilities:
 
 ```text
-Orchestrator 决定什么有资格进入本轮
-Context Builder 统一组合内容和消费一次性状态
-Hook 只负责运输
-Claude Code 继续保留原始用户消息
+Orchestrator decides what qualifies for this turn
+Context Builder assembles content and consumes one-shot state
+Hook handles transport only
+Claude Code preserves the original user message
 ```
 
-当动态上下文开始拥有不同来源、不同生命周期和不同消费资格时，把它从用户消息中分离出来，会比继续扩展字符串模板更简单，也更容易排障。
+When dynamic context starts coming from different sources, with different lifecycles and different consumption rules, separating it from user messages will be simpler to maintain — and easier to debug — than continuing to extend string templates.
 
-## 参考
+## References
 
 - [Claude Code Hooks reference](https://code.claude.com/docs/en/hooks)
 - [Automate actions with hooks](https://code.claude.com/docs/en/hooks-guide)
 
 ## License
 
-本文与示例代码均以 [MIT License](LICENSE) 发布。Copyright (c) 2026 Berlin.
+This document and example code are released under the [MIT License](LICENSE). Copyright (c) 2026 Rossignol6712.
