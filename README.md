@@ -61,6 +61,74 @@ Claude Code's `UserPromptSubmit` fires before the user prompt reaches the model.
 
 Per the [official Hooks reference](https://code.claude.com/docs/en/hooks#userpromptsubmit), `additionalContext` is added as a system reminder in the current context — it does not replace the user message. Do not further assume that all model providers will use the exact same underlying API role; the public contract guarantees Claude Code's system-reminder semantics.
 
+## Before vs After: What the Model Actually Sees
+
+> The following is a simplified semantic view. In Claude Code, `additionalContext` enters the context as a system reminder — this does not imply that all model providers use the exact same underlying API role.
+
+Suppose the user sends:
+
+```text
+Review the authentication changes.
+```
+
+The current runtime state is:
+
+```text
+branch=feature/auth
+ci=passing
+```
+
+And there is a one-shot rule armed for the next interactive turn:
+
+```text
+Review trust boundaries before style issues.
+```
+
+### Before: everything concatenated into the user message
+
+```text
+[user]
+
+[Runtime state]
+branch=feature/auth
+ci=passing
+
+[One-time instruction]
+Review trust boundaries before style issues.
+
+Review the authentication changes.
+```
+
+From the model's perspective, runtime state, temporary rules, and the actual question all come from the same user message. Their source and lifecycle can only be guessed from text labels.
+
+### After: user message and Hook context separated
+
+```text
+[user]
+
+Review the authentication changes.
+```
+
+```text
+[UserPromptSubmit additionalContext · system reminder]
+
+[Runtime state]
+branch=feature/auth
+ci=passing
+
+[One-time instruction]
+Review trust boundaries before style issues.
+```
+
+The model still sees both parts, but attribution is now separate:
+
+```text
+What the user said              → original user message
+What the system knows this turn → Hook additionalContext
+```
+
+The point is not that an extra block of text was injected — it's that dynamic context no longer masquerades as user speech. The original message stays clean, and runtime state gets its own eligibility rules, consumption logic, and failure strategy.
+
 ## Classify First, Assemble Context Second
 
 The Hook should not guess business type from prompt content. Classification belongs in the orchestration layer — the part that actually knows where the call came from.
